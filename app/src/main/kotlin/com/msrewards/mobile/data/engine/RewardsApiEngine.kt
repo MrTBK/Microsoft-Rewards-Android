@@ -325,11 +325,14 @@ class RewardsApiEngine(
         // Persist updated cookies after all passes
         onSessionUpdated(
             http.exportCookies("bing.com").ifBlank { session.bingCookies },
-            http.exportCookies("rewards.bing.com").ifBlank { session.rewardsCookies },
+            if (rewardsAuthWarningLogged) "" else http.exportCookies("rewards.bing.com").ifBlank { session.rewardsCookies },
             activeToken,
             activeRefresh,
             currentSummary.email.ifBlank { session.email }
         )
+        if (rewardsAuthWarningLogged) {
+            onRewardsAuthRequired()
+        }
         val gained = currentSummary.points - startPoints
         log(LogLevel.SUCCESS, "DONE", "Run finished! Balance: ${currentSummary.points} pts (+$gained)")
         return currentSummary
