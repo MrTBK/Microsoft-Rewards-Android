@@ -245,7 +245,12 @@ fun LoginWebViewScreen(
                                     !current.contains("/auth/", ignoreCase = true)
                                 if (rewardsWarmupStarted && landedOnRewards && !oauthStarted && view != null) {
                                     statusText = "Rewards connected! Authorizing mobile app token..."
-                                    startOAuthStep(view)
+                                    scope.launch {
+                                        kotlinx.coroutines.delay(600L)
+                                        if (!oauthStarted && view.url.orEmpty().startsWith("https://rewards.bing.com")) {
+                                            startOAuthStep(view)
+                                        }
+                                    }
                                 }
                             }
                         }
