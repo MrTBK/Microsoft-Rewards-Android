@@ -462,9 +462,13 @@ object RewardsRunManager {
     ) {
         val current = _uiState.value.accounts.map { account ->
             if (account.id == accountId) {
+                val merged = summary.copy(
+                    streakProtectionOn = summary.streakProtectionOn ?: account.summary.streakProtectionOn,
+                    streakProtectionDaysLeft = summary.streakProtectionDaysLeft ?: account.summary.streakProtectionDaysLeft
+                )
                 account.copy(
-                    email = summary.email.ifBlank { account.email },
-                    summary = summary,
+                    email = merged.email.ifBlank { account.email },
+                    summary = merged,
                     needsReLogin = false
                 )
             } else account
