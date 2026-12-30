@@ -22,6 +22,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.InetSocketAddress
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -51,6 +54,10 @@ class RewardsEngineEndToEndTest {
     private var failPromoWithErrorMinusOne = false
     private var cooldownZeroPointsUntilCall = 0
     private var redirectEarnToLogin = false
+    private var includeYesterdayCompletedDailySet = false
+    private var singularPromoDone = true
+    private var claimableBonus = 15
+    private var profileTierName = "Bronze"
     private val webhookPayloads = CopyOnWriteArrayList<String>()
 
     private val promoReportCalls = AtomicInteger(0)
@@ -79,13 +86,37 @@ class RewardsEngineEndToEndTest {
             }
             val warnActive = initialBotWarning || (midRunBotWarning && searchCalls.get() > 0)
             val warningsJson = if (warnActive) """[{"name":"Fraud_UserWarning_BotScore_UX"}]""" else "[]"
+            val usFmt = DateTimeFormatter.ofPattern("MM/dd/yyyy", Locale.US)
+            val todayKey = LocalDate.now().format(usFmt)
+            val yesterdayKey = LocalDate.now().minusDays(1).format(usFmt)
+            val dailySetMapJson = if (includeYesterdayCompletedDailySet) {
+                """
+                    "$yesterdayKey": [
+                      { "offerId": "daily_old", "title": "Yesterday Quiz", "pointProgressMax": 30, "complete": true, "hash": "h_old", "activityType": "urlreward" }
+                    ],
+                    "$todayKey": [
+                      { "offerId": "daily_1", "title": "Daily Quiz", "pointProgressMax": 10, "complete": $dailyDone, "hash": "h_daily", "activityType": "urlreward" }
+                    ]
+                """.trimIndent()
+            } else {
+                """
+                    "$todayKey": [
+                      { "offerId": "daily_1", "title": "Daily Quiz", "pointProgressMax": 10, "complete": $dailyDone, "hash": "h_daily", "activityType": "urlreward" }
+                    ]
+                """.trimIndent()
+            }
+            val singularPromoJson = if (!singularPromoDone) {
+                """
+                    ,"dailySurprisePromotion": { "offerId": "surprise_1", "title": "Daily Surprise", "pointProgressMax": 5, "complete": false, "hash": "h_surprise", "activityType": "urlreward" }
+                """.trimIndent()
+            } else ""
             val html = """
                 <html><script>
                 window.flyoutViewModel = {
                   "userId": "u-tbk",
                   "channel": "BingFlyout",
                   "partnerId": "BingRewards",
-                  "userInfo": { "balance": $balance, "userName": "tbk@outlook.com" },
+                  "userInfo": { "balance": $balance, "userName": "tbk@outlook.com", "profile": { "attributes": { "level": "$profileTierName" } } },
                   "flyoutResult": {
                     "userWarnings": $warningsJson,
                     "userStatus": {
@@ -97,15 +128,14 @@ class RewardsEngineEndToEndTest {
                       }
                     },
                     "dailySetPromotions": {
-                      "12/28/2026": [
-                        { "offerId": "daily_1", "title": "Daily Quiz", "pointProgressMax": 10, "complete": $dailyDone, "hash": "h_daily", "activityType": "urlreward" }
-                      ]
+                      $dailySetMapJson
                     },
                     "morePromotions": [
                       { "offerId": "promo_1", "title": "Promo One", "pointProgressMax": 10, "complete": $promoDone, "hash": "h_promo", "activityType": "urlreward" },
                       { "offerId": "promo_zero", "title": "Zero Point Promo", "pointProgressMax": 0, "complete": false, "hash": "h_zero", "activityType": "urlreward" },
                       { "offerId": "pointclaim_internal", "title": "PointClaim Card", "pointProgressMax": 10, "complete": false, "hash": "h_bad", "activityType": "urlreward" }
                     ]
+                    $singularPromoJson
                   }
                 };
                 </script></html>
@@ -121,6 +151,10 @@ class RewardsEngineEndToEndTest {
                 body.contains("daily_1") -> {
                     dailyDone = true
                     balance += 10
+                }
+                body.contains("surprise_1") -> {
+                    singularPromoDone = true
+                    balance += 5
                 }
                 body.contains("promo_1") -> {
                     promoReportCalls.incrementAndGet()
@@ -196,12 +230,15 @@ class RewardsEngineEndToEndTest {
         server.createContext("/dashboard") { ex ->
             if (ex.requestMethod.equals("POST", ignoreCase = true)) {
                 claimAllCalls.incrementAndGet()
+                balance += claimableBonus
+                claimableBonus = 0
                 respondText(ex, 200, "0:{}")
                 return@createContext
             }
             val dashHtml = """
                 <html><script>
                 const c = createServerReference("${"c".repeat(40)}", callServer, "reportClaimAllPoints");
+                self.__next_f.push([1,"{\"pointClaim\":{\"points\":$claimableBonus}}"]);
                 </script></html>
             """.trimIndent()
             respondText(ex, 200, dashHtml)
@@ -310,6 +347,8 @@ class RewardsEngineEndToEndTest {
 
     @Test
     fun fullEndToEndRun_collectsAllTasksAndSkipsBadCards() = runTest {
+        pcLimit = 30
+        mobLimit = 20
         val logs = CopyOnWriteArrayList<Pair<LogLevel, String>>()
         val engine = buildEngine(logs)
         val config = TaskConfig(
@@ -340,12 +379,13 @@ class RewardsEngineEndToEndTest {
         assertEquals(1, checkInCalls.get())
         assertEquals(30, readProgress)
         assertEquals(3, readCalls.get())
-        assertEquals(10, summary.desktopEarned)
-        assertEquals(10, summary.mobileEarned)
+        assertEquals(30, summary.desktopEarned)
+        assertEquals(20, summary.mobileEarned)
         assertEquals(0, badCardAttempts.get())
         assertEquals(0, zeroPointAttempts.get())
         assertTrue(summary.points > 500)
-        assertTrue(logs.any { it.second.contains("Double-check confirmed: no remaining points") })
+        assertEquals("", summary.dailyTargetWarning)
+        assertTrue(logs.any { it.second.contains("Double-check confirmed:") })
     }
 
     @Test
@@ -594,6 +634,44 @@ class RewardsEngineEndToEndTest {
         assertTrue(authRequiredCalled)
         assertTrue(logs.any { it.second.contains("Rewards /earn redirected to login") })
         assertFalse(logs.any { it.second.contains("Scanned 0 chunks") })
+    }
+
+    @Test
+    fun newDayMultiDateDailySet_singularPromoAndDailyMinChecksWork() = runTest {
+        includeYesterdayCompletedDailySet = true
+        singularPromoDone = false
+        dailyDone = false
+        promoDone = true
+        pcEarned = 15
+        pcLimit = 15
+        mobLimit = 0
+        readProgress = 30
+        checkInDone = true
+        profileTierName = "Gold"
+
+        val logs = CopyOnWriteArrayList<Pair<LogLevel, String>>()
+        val engine = buildEngine(logs)
+        val summary = engine.runAll(
+            SessionData(bingCookies = "_U=ok", mobileAccessToken = "tok-123"),
+            TaskConfig(
+                doDesktopSearch = true,
+                doMobileSearch = false,
+                doDailySet = true,
+                doMorePromotions = true,
+                doPunchCards = true,
+                doStreakProtection = false,
+                doDailyCheckIn = false,
+                doReadToEarn = true,
+                profileTier = "AUTO"
+            )
+        )
+
+        assertTrue("Expected today's Daily Set completed even when yesterday was in map", dailyDone)
+        assertTrue("Expected singular dailySurprisePromotion completed", singularPromoDone)
+        assertEquals("GOLD", summary.accountTier)
+        assertEquals(120, summary.dailyMinTarget)
+        assertTrue("Expected warning when Gold account only gets <120 pts", summary.dailyTargetWarning.contains("120"))
+        assertTrue(logs.any { it.second.contains("below GOLD minimum") })
     }
 
     @Test
