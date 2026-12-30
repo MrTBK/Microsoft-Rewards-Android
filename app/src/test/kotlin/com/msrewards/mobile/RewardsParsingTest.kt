@@ -216,4 +216,15 @@ class RewardsParsingTest {
         assertTrue(d1.desktopUserAgent.isNotBlank())
         assertTrue(d1.mobileUserAgent != d2.mobileUserAgent || d1.desktopUserAgent != d2.desktopUserAgent)
     }
+
+    @Test
+    fun extractClaimablePoints_andProfileTier_work() {
+        val rsc = """self.__next_f.push([1,"{\"pointClaim\":{\"points\":25},\"activeLevelName\":\"Gold\"}"]);"""
+        assertEquals(25, RewardsParsers.extractClaimablePoints(rsc))
+        assertEquals("GOLD", RewardsParsers.extractProfileTier(null, rsc))
+
+        val vmHtml = """<script>window.flyoutViewModel={"userInfo":{"profile":{"attributes":{"level":"Bronze"}}}};</script>"""
+        val vm = RewardsParsers.extractFlyoutViewModel(vmHtml)
+        assertEquals("BRONZE", RewardsParsers.extractProfileTier(vm, vmHtml))
+    }
 }
