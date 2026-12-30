@@ -470,14 +470,27 @@ object RewardsRunManager {
                 val rEarned = readPair?.first ?: 0
                 val rLimit = readPair?.second ?: account.summary.readToEarnLimit
                 val dailyEarnedPts = snapshot.dailySetCards.filter { it.complete }.sumOf { it.points }
+                val dailyTotalPts = snapshot.dailySetCards.sumOf { it.points }
                 val effectiveTier = when (account.config.profileTier.uppercase()) {
                     "GOLD" -> "GOLD"
                     "BRONZE" -> "BRONZE"
                     else -> snapshot.summary.accountTier.ifBlank { account.summary.accountTier }
                 }
-                val minTarget = when {
-                    effectiveTier == "GOLD" || snapshot.dailyPointMax >= 120 -> maxOf(120, snapshot.dailyPointMax)
-                    else -> maxOf(75, snapshot.dailyPointMax)
+                val quotaTarget = maxOf(
+                    snapshot.dailyPointMax,
+                    (if (account.config.doDesktopSearch) snapshot.summary.desktopLimit else 0) +
+                        (if (account.config.doMobileSearch) snapshot.summary.mobileLimit else 0) +
+                        (if (account.config.doDailySet) dailyTotalPts else 0) +
+                        (if (account.config.doReadToEarn) rLimit else 0)
+                )
+                val minTarget = when (account.config.profileTier.uppercase()) {
+                    "GOLD" -> maxOf(120, quotaTarget)
+                    "BRONZE" -> maxOf(75, quotaTarget)
+                    else -> when {
+                        quotaTarget > 0 -> quotaTarget
+                        effectiveTier == "GOLD" || snapshot.dailyPointMax >= 120 -> maxOf(120, snapshot.dailyPointMax)
+                        else -> maxOf(75, snapshot.dailyPointMax)
+                    }
                 }
                 val effectiveToday = maxOf(
                     snapshot.summary.todayPoints,
