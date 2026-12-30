@@ -165,10 +165,14 @@ class RewardsRunWorker(
                             startPoints = baseline,
                             endPoints = finalSummary.points,
                             gained = gained,
-                            status = "COMPLETED"
+                            status = if (finalSummary.dailyTargetWarning.isNotBlank()) "PARTIAL" else "COMPLETED",
+                            note = finalSummary.dailyTargetWarning
                         )
                     )
-                    summaryLines += "${finalSummary.email.ifBlank { account.displayName }}: ${finalSummary.points} pts (+$gained)"
+                    val warnSuffix = if (finalSummary.dailyTargetWarning.isNotBlank()) {
+                        " (${finalSummary.dailyTargetWarning})"
+                    } else ""
+                    summaryLines += "${finalSummary.email.ifBlank { account.displayName }}: ${finalSummary.points} pts (+$gained)$warnSuffix"
                 } catch (ce: CancellationException) {
                     RewardsRunManager.appendLog(LogLevel.WARN, "FLOW", "Run cancelled")
                     throw ce
