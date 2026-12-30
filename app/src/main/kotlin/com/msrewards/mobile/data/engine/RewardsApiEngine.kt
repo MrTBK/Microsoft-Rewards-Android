@@ -29,6 +29,8 @@ import kotlinx.serialization.json.put
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
@@ -63,6 +65,9 @@ class RewardsApiEngine(
     private var activeEmailHint = ""
     private var activeMobileAccess = ""
     private var activeMobileRefresh = ""
+    private var lastDailyPointMax = 0
+    private var lastReadEarned = 0
+    private var lastReadLimit = 0
 
     data class FlyoutSnapshot(
         val summary: AccountSummary,
@@ -72,7 +77,8 @@ class RewardsApiEngine(
         val dailySetCards: List<FlyoutCard>,
         val morePromoCards: List<FlyoutCard>,
         val punchCards: List<PunchCardInfo>,
-        val botWarning: String? = null
+        val botWarning: String? = null,
+        val dailyPointMax: Int = 0
     )
 
     private fun scaledDelayMs(rawMs: Long): Long =
@@ -93,12 +99,16 @@ class RewardsApiEngine(
         activeEmailHint = session.email
         activeMobileAccess = session.mobileAccessToken
         activeMobileRefresh = session.mobileRefreshToken
+        lastDailyPointMax = 0
+        lastReadEarned = 0
+        lastReadLimit = 0
         var currentSnapshot = fetchFlyoutSnapshot(session.email, throwOnAuthError = true)
             ?: throw IllegalStateException("Could not reach Microsoft Rewards. Check your internet connection and retry.")
 
         checkSafetySnapshot(currentSnapshot, config)
 
-        var currentSummary = currentSnapshot.summary
+        lastDailyPointMax = currentSnapshot.dailyPointMax
+        var currentSummary = applyDailyTargetMeta(currentSnapshot.summary, currentSnapshot, config)
         activeEmailHint = currentSummary.email.ifBlank { session.email }
         val startPoints = currentSummary.points
         onSummaryUpdate(currentSummary)
@@ -107,7 +117,11 @@ class RewardsApiEngine(
             LogLevel.INFO,
             "FLOW",
             "Balance: $startPoints pts | PC: ${currentSummary.desktopEarned}/${currentSummary.desktopLimit} | " +
-                "Mobile: ${currentSummary.mobileEarned}/${currentSummary.mobileLimit} | Streak: ${currentSummary.streakCount}d"
+                "Mobile: ${currentSummary.mobileEarned}/${currentSummary.mobileLimit} | " +
+                "Daily: ${currentSummary.dailySetDone}/${currentSummary.dailySetTotal} | " +
+                "Promos: ${currentSummary.morePromosDone}/${currentSummary.morePromosTotal} | " +
+                "MinTarget: ${currentSummary.dailyMinTarget} (${currentSummary.accountTier.ifBlank { "BRONZE" }}) | " +
+                "Streak: ${currentSummary.streakCount}d"
         )
 
         var activeToken = session.mobileAccessToken
@@ -161,7 +175,7 @@ class RewardsApiEngine(
             fetchFlyoutSnapshot(currentSummary.email)?.let {
                 checkSafetySnapshot(it, config)
                 currentSnapshot = it
-                currentSummary = mergeMeta(it.summary, currentSummary)
+                currentSummary = mergeMeta(it.summary, currentSummary, it, config)
                 onSummaryUpdate(currentSummary)
             }
         }
@@ -179,7 +193,7 @@ class RewardsApiEngine(
             fetchFlyoutSnapshot(currentSummary.email)?.let {
                 checkSafetySnapshot(it, config)
                 currentSnapshot = it
-                currentSummary = mergeMeta(it.summary, currentSummary)
+                currentSummary = mergeMeta(it.summary, currentSummary, it, config)
                 onSummaryUpdate(currentSummary)
             }
         }
@@ -192,7 +206,7 @@ class RewardsApiEngine(
             fetchFlyoutSnapshot(currentSummary.email)?.let {
                 checkSafetySnapshot(it, config)
                 currentSnapshot = it
-                currentSummary = mergeMeta(it.summary, currentSummary)
+                currentSummary = mergeMeta(it.summary, currentSummary, it, config)
                 onSummaryUpdate(currentSummary)
             }
         }
@@ -215,7 +229,15 @@ class RewardsApiEngine(
             if (activeToken.isBlank()) {
                 log(LogLevel.WARN, "READ", "Skipped: mobile OAuth token missing. Use Re-login to enable.")
             } else {
-                runReadToEarn(activeToken, config)
+                val (rEarned, rLimit) = runReadToEarn(activeToken, config)
+                lastReadEarned = rEarned
+                lastReadLimit = rLimit
+                currentSummary = applyDailyTargetMeta(
+                    currentSummary.copy(readToEarnEarned = rEarned, readToEarnLimit = rLimit),
+                    currentSnapshot,
+                    config
+                )
+                onSummaryUpdate(currentSummary)
             }
         }
 
@@ -236,7 +258,7 @@ class RewardsApiEngine(
             currentCoroutineContext().ensureActive()
             onStatusUpdate("Running desktop searches...")
             runSearches(isMobile = false, queries = queries, config = config, currentSummary = currentSummary) { updated ->
-                currentSummary = mergeMeta(updated, currentSummary)
+                currentSummary = mergeMeta(updated, currentSummary, currentSnapshot, config)
                 onSummaryUpdate(currentSummary)
             }
         }
@@ -246,13 +268,24 @@ class RewardsApiEngine(
             currentCoroutineContext().ensureActive()
             onStatusUpdate("Running mobile searches...")
             runSearches(isMobile = true, queries = queries, config = config, currentSummary = currentSummary) { updated ->
-                currentSummary = mergeMeta(updated, currentSummary)
+                currentSummary = mergeMeta(updated, currentSummary, currentSnapshot, config)
                 onSummaryUpdate(currentSummary)
             }
         }
 
-        // Final double-verification pass before marking complete
+        // 9. Claim any bonus points unlocked by searches/activities
+        if (config.doPunchCards) {
+            currentCoroutineContext().ensureActive()
+            onStatusUpdate("Checking bonus points...")
+            tryClaimBonusPoints()?.let { bonusPts ->
+                currentSummary = currentSummary.copy(points = currentSummary.points + bonusPts)
+                onSummaryUpdate(currentSummary)
+            }
+        }
+
+        // Final double-verification & minimum daily target recovery pass
         var verificationPass = 1
+        var retriedBelowMinOnce = false
         while (verificationPass <= MAX_VERIFICATION_PASSES) {
             currentCoroutineContext().ensureActive()
             onStatusUpdate("Double-checking remaining points...")
@@ -260,7 +293,17 @@ class RewardsApiEngine(
             val verified = fetchFlyoutSnapshot(currentSummary.email) ?: break
             checkSafetySnapshot(verified, config)
             currentSnapshot = verified
-            currentSummary = mergeMeta(verified.summary, currentSummary)
+
+            if (config.doReadToEarn && activeToken.isNotBlank()) {
+                val readAttrs = fetchPlatformPromo("SAAndroid", "msnreadearn", readEarnHeaders(activeToken))
+                    ?.get("attributes").asObj()
+                if (readAttrs != null) {
+                    lastReadEarned = readAttrs.intOrNull("pointprogress") ?: lastReadEarned
+                    lastReadLimit = readAttrs.intOrNull("pointmax") ?: lastReadLimit
+                }
+            }
+
+            currentSummary = mergeMeta(verified.summary, currentSummary, verified, config)
             onSummaryUpdate(currentSummary)
 
             val pendingDaily = if (config.doDailySet) {
@@ -275,26 +318,69 @@ class RewardsApiEngine(
             val mobRemaining = if (config.doMobileSearch) {
                 (currentSummary.mobileLimit - currentSummary.mobileEarned).coerceAtLeast(0)
             } else 0
+            val readPending = config.doReadToEarn && activeToken.isNotBlank() && lastReadLimit > 0 && lastReadEarned < lastReadLimit
+            val checkInPending = if (config.doDailyCheckIn && activeToken.isNotBlank()) {
+                val checkInAttrs = fetchPlatformPromo("SAIOS", "checkin", checkInHeaders(activeToken))
+                    ?.get("attributes").asObj()
+                checkInAttrs != null && !isCheckInCompleteToday(checkInAttrs)
+            } else false
 
-            val anythingLeft = pendingDaily.isNotEmpty() || pendingPromos.isNotEmpty() || pcRemaining > 0 || mobRemaining > 0
-            if (!anythingLeft) {
-                log(LogLevel.SUCCESS, "VERIFY", "Double-check confirmed: no remaining points to collect")
+            val minTarget = currentSummary.dailyMinTarget.coerceAtLeast(75)
+            val belowMinTarget = currentSummary.todayPoints < minTarget
+            val anythingLeft = pendingDaily.isNotEmpty() || pendingPromos.isNotEmpty() ||
+                pcRemaining > 0 || mobRemaining > 0 || readPending || checkInPending
+
+            if (!anythingLeft && !belowMinTarget) {
+                currentSummary = currentSummary.copy(dailyTargetWarning = "")
+                onSummaryUpdate(currentSummary)
+                log(
+                    LogLevel.SUCCESS,
+                    "VERIFY",
+                    "Double-check confirmed: ${currentSummary.todayPoints}/$minTarget pts today (all tasks & bonus checked)"
+                )
+                break
+            }
+
+            if (!anythingLeft && belowMinTarget) {
+                if (!retriedBelowMinOnce && verificationPass < MAX_VERIFICATION_PASSES) {
+                    retriedBelowMinOnce = true
+                    log(
+                        LogLevel.WARN,
+                        "VERIFY",
+                        "Today's points (${currentSummary.todayPoints}/$minTarget) below ${currentSummary.accountTier.ifBlank { "BRONZE" }} minimum; re-checking dashboard, /earn & bonus..."
+                    )
+                    if (config.doPunchCards) {
+                        runPunchCards(verified, config)
+                    }
+                    verificationPass++
+                    continue
+                }
+                val missingHints = buildList {
+                    if (verified.dailySetCards.any { !it.complete }) add("DailySet")
+                    if (verified.morePromoCards.any { !it.complete && it.points > 0 }) add("MorePromos")
+                    if (config.doDesktopSearch && currentSummary.desktopLimit > currentSummary.desktopEarned) add("PC")
+                    if (config.doMobileSearch && currentSummary.mobileLimit > currentSummary.mobileEarned) add("Mobile")
+                    if (config.doReadToEarn && (lastReadLimit == 0 || lastReadEarned < lastReadLimit)) add("Read(${lastReadEarned}/${lastReadLimit.takeIf { it > 0 } ?: 30})")
+                }.joinToString(", ").ifBlank { "check account/region/session" }
+                val warnMsg = "Today's points ${currentSummary.todayPoints}/$minTarget pts (${currentSummary.accountTier.ifBlank { "BRONZE" }} min) | $missingHints"
+                currentSummary = currentSummary.copy(dailyTargetWarning = warnMsg)
+                onSummaryUpdate(currentSummary)
+                log(LogLevel.WARN, "VERIFY", warnMsg)
                 break
             }
 
             if (verificationPass == MAX_VERIFICATION_PASSES) {
-                log(
-                    LogLevel.WARN,
-                    "VERIFY",
-                    "Still remaining after verification | PC=$pcRemaining | Mob=$mobRemaining | Daily=${pendingDaily.size} | Promos=${pendingPromos.size}"
-                )
+                val warnMsg = "Still remaining after verification | Today=${currentSummary.todayPoints}/$minTarget | PC=$pcRemaining | Mob=$mobRemaining | Daily=${pendingDaily.size} | Promos=${pendingPromos.size}"
+                currentSummary = currentSummary.copy(dailyTargetWarning = if (belowMinTarget) warnMsg else "")
+                onSummaryUpdate(currentSummary)
+                log(LogLevel.WARN, "VERIFY", warnMsg)
                 break
             }
 
             log(
                 LogLevel.INFO,
                 "VERIFY",
-                "Found more points (PC=$pcRemaining, Mob=$mobRemaining, Daily=${pendingDaily.size}, Promos=${pendingPromos.size}) — running verification pass"
+                "Found more points (PC=$pcRemaining, Mob=$mobRemaining, Daily=${pendingDaily.size}, Promos=${pendingPromos.size}, Read=$readPending, CheckIn=$checkInPending) — running verification pass"
             )
 
             if (pendingDaily.isNotEmpty()) {
@@ -305,17 +391,31 @@ class RewardsApiEngine(
                 onStatusUpdate("Verifying More Promotions...")
                 runFlyoutCards("MORE-PROMOS", pendingPromos, verified, config)
             }
+            if (config.doPunchCards) {
+                onStatusUpdate("Verifying Quests & Bonus...")
+                runPunchCards(verified, config)
+            }
+            if (checkInPending) {
+                onStatusUpdate("Verifying Daily Check-In...")
+                runDailyCheckIn(activeToken)
+            }
+            if (readPending) {
+                onStatusUpdate("Verifying Read to Earn...")
+                val (rEarned, rLimit) = runReadToEarn(activeToken, config)
+                lastReadEarned = rEarned
+                lastReadLimit = rLimit
+            }
             if (pcRemaining > 0 && queries.isNotEmpty()) {
                 onStatusUpdate("Verifying desktop searches ($pcRemaining left)...")
                 runSearches(isMobile = false, queries = queries.shuffled(), config = config, currentSummary = currentSummary) { updated ->
-                    currentSummary = mergeMeta(updated, currentSummary)
+                    currentSummary = mergeMeta(updated, currentSummary, currentSnapshot, config)
                     onSummaryUpdate(currentSummary)
                 }
             }
             if (mobRemaining > 0 && queries.isNotEmpty()) {
                 onStatusUpdate("Verifying mobile searches ($mobRemaining left)...")
                 runSearches(isMobile = true, queries = queries.shuffled(), config = config, currentSummary = currentSummary) { updated ->
-                    currentSummary = mergeMeta(updated, currentSummary)
+                    currentSummary = mergeMeta(updated, currentSummary, currentSnapshot, config)
                     onSummaryUpdate(currentSummary)
                 }
             }
@@ -345,13 +445,13 @@ class RewardsApiEngine(
      */
     suspend fun hasPendingWork(session: SessionData, config: TaskConfig): Boolean {
         val snapshot = fetchFlyoutSnapshot(session.email, throwOnAuthError = true) ?: return true
-        onSummaryUpdate(snapshot.summary)
+        var summary = applyDailyTargetMeta(snapshot.summary, snapshot, config)
 
         val pcRemaining = if (config.doDesktopSearch) {
-            (snapshot.summary.desktopLimit - snapshot.summary.desktopEarned).coerceAtLeast(0)
+            (summary.desktopLimit - summary.desktopEarned).coerceAtLeast(0)
         } else 0
         val mobRemaining = if (config.doMobileSearch) {
-            (snapshot.summary.mobileLimit - snapshot.summary.mobileEarned).coerceAtLeast(0)
+            (summary.mobileLimit - summary.mobileEarned).coerceAtLeast(0)
         } else 0
         val dailyPending = config.doDailySet && snapshot.dailySetCards.any { isActionableCard(it, config) }
         val promosPending = config.doMorePromotions && snapshot.morePromoCards.any { isActionableCard(it, config) }
@@ -359,6 +459,7 @@ class RewardsApiEngine(
             !card.complete && card.children.any { !it.complete && !it.locked && it.hash.isNotBlank() }
         }
         if (pcRemaining > 0 || mobRemaining > 0 || dailyPending || promosPending || punchPending) {
+            onSummaryUpdate(summary)
             return true
         }
 
@@ -377,38 +478,62 @@ class RewardsApiEngine(
                 http.exportCookies("rewards.bing.com").ifBlank { session.rewardsCookies },
                 activeToken,
                 activeRefresh,
-                snapshot.summary.email.ifBlank { session.email }
+                summary.email.ifBlank { session.email }
             )
             if (activeToken.isNotBlank()) {
                 if (config.doReadToEarn) {
                     val readAttrs = fetchPlatformPromo("SAAndroid", "msnreadearn", readEarnHeaders(activeToken))
                         ?.get("attributes").asObj()
-                    if (readAttrs != null && !isReadToEarnComplete(readAttrs)) {
-                        return true
+                    if (readAttrs != null) {
+                        val rProg = readAttrs.intOrNull("pointprogress") ?: 0
+                        val rMax = readAttrs.intOrNull("pointmax") ?: 30
+                        summary = summary.copy(
+                            readToEarnEarned = rProg,
+                            readToEarnLimit = rMax,
+                            todayPoints = maxOf(summary.todayPoints, summary.desktopEarned + summary.mobileEarned + snapshot.dailySetCards.filter { it.complete }.sumOf { it.points } + rProg)
+                        )
+                        if (!isReadToEarnComplete(readAttrs)) {
+                            onSummaryUpdate(summary)
+                            return true
+                        }
                     }
                 }
                 if (config.doDailyCheckIn) {
                     val checkInAttrs = fetchPlatformPromo("SAIOS", "checkin", checkInHeaders(activeToken))
                         ?.get("attributes").asObj()
                     if (checkInAttrs != null && !isCheckInCompleteToday(checkInAttrs)) {
+                        onSummaryUpdate(summary)
                         return true
                     }
                 }
             }
         }
+        onSummaryUpdate(summary)
         return false
+    }
+
+    suspend fun fetchMobileReadProgress(accessToken: String): Pair<Int, Int>? {
+        if (accessToken.isBlank()) return null
+        val readAttrs = fetchPlatformPromo("SAAndroid", "msnreadearn", readEarnHeaders(accessToken))
+            ?.get("attributes").asObj() ?: return null
+        val prog = readAttrs.intOrNull("pointprogress") ?: 0
+        val max = readAttrs.intOrNull("pointmax") ?: 30
+        return prog to max
     }
 
     suspend fun fetchFlyoutSnapshot(
         emailHint: String = "",
         throwOnAuthError: Boolean = false
     ): FlyoutSnapshot? {
+        val cacheBust = System.currentTimeMillis()
         val pageRes = runCatching {
             http.get(
-                url = "$bingOrigin$FLYOUT_PAGE_PATH",
+                url = "$bingOrigin$FLYOUT_PAGE_PATH&_t=$cacheBust",
                 headers = mapOf(
                     "User-Agent" to RewardsHttpClient.DESKTOP_USER_AGENT,
                     "Referer" to "$bingOrigin/",
+                    "Cache-Control" to "no-cache",
+                    "Pragma" to "no-cache",
                     "Accept" to "text/html,application/xhtml+xml"
                 )
             )
@@ -457,11 +582,6 @@ class RewardsApiEngine(
             fetchMobileCounterFallback()?.let { mobileCounter = it }
         }
 
-        val totalTodayPoints = maxOf(
-            dailyPointCounter.first,
-            pcCounter.first + mobileCounter.first + activityCounter.first
-        )
-
         val streakCount = userInfo?.get("streak").asObj()?.intOrNull("streakCount")
             ?: flyoutResult["streakBonusPromotions"].asArr()?.firstOrNull().asObj()?.intOrNull("activityProgress")
             ?: flyoutResult["streakPromotion"].asObj()?.intOrNull("activityProgress")
@@ -471,27 +591,56 @@ class RewardsApiEngine(
         val extraArrayKeys = listOf(
             "morePromotions",
             "morePromotionsWithoutPromotionalItems",
+            "promotionalItems",
             "highValueActionPromotions",
             "edgeHighValueActionPromotions",
             "exploreOnBingPromotions",
             "exploreOnOutlookPromotions",
             "dailySurpriseL2Promotions",
             "onboardingChecklistPromotions",
-            "browseStreakPromotions"
+            "browseStreakPromotions",
+            "impressionPromotions"
+        )
+        val singularKeys = listOf(
+            "promotionalItem",
+            "acquisitionPromotion",
+            "bingOnboardingPromotion",
+            "bingTrialStreakPromotion",
+            "dailySurprisePromotion",
+            "edgeAcquisitionPromotion",
+            "exploreOnBingAnyCardCompletionPromotion",
+            "onboardingChecklistBonusPromotion",
+            "onboardingPromotion",
+            "oneTimeStreakPromotion",
+            "partnerGreetingPromotion",
+            "searchStreakPromotion"
         )
         val collectedPromos = mutableListOf<FlyoutCard>()
         for (key in extraArrayKeys) {
             collectedPromos += parseCardArray(flyoutResult[key].asArr())
+        }
+        for (key in singularKeys) {
+            flyoutResult[key].asObj()?.let { obj ->
+                parseCardObject(obj)?.let { collectedPromos.add(it) }
+            }
         }
         val dailyIds = dailyCards.map { it.offerId }.toSet()
         val dedupedMorePromos = collectedPromos
             .filter { it.offerId !in dailyIds && !isNonReportableCard(it) }
             .distinctBy { it.offerId }
 
+        val dailySetEarnedPts = dailyCards.filter { it.complete }.sumOf { it.points }
+        val totalTodayPoints = maxOf(
+            dailyPointCounter.first,
+            pcCounter.first + mobileCounter.first + maxOf(activityCounter.first, dailySetEarnedPts)
+        )
+
         val punchCards = fetchPunchCardsFromUserInfo(flyoutResult)
         val detectedEmail = RewardsParsers.extractEmail(viewModel, pageRes.body).ifBlank { emailHint }
         val (detectedCountry, detectedLang) = RewardsParsers.extractAccountLocale(viewModel)
         val botWarning = RewardsParsers.detectBotWarning(viewModel, pageRes.body)
+        val detectedTier = RewardsParsers.extractProfileTier(viewModel, pageRes.body)
+        val defaultMinTarget = resolveDailyMinTarget(detectedTier, dailyPointCounter.second, null)
 
         return FlyoutSnapshot(
             summary = AccountSummary(
@@ -511,7 +660,9 @@ class RewardsApiEngine(
                 morePromosTotal = dedupedMorePromos.size,
                 punchCardsDone = punchCards.count { it.complete },
                 punchCardsTotal = punchCards.size,
-                lastUpdatedMs = System.currentTimeMillis()
+                lastUpdatedMs = System.currentTimeMillis(),
+                accountTier = detectedTier,
+                dailyMinTarget = defaultMinTarget
             ),
             userId = userId,
             channel = channel,
@@ -519,7 +670,8 @@ class RewardsApiEngine(
             dailySetCards = dailyCards,
             morePromoCards = dedupedMorePromos,
             punchCards = punchCards,
-            botWarning = botWarning
+            botWarning = botWarning,
+            dailyPointMax = dailyPointCounter.second
         )
     }
 
@@ -531,7 +683,7 @@ class RewardsApiEngine(
             id.contains("pointclaim") ||
             id.contains("searchandearn") ||
             id.contains("streakprotection") ||
-            id.contains("onboarding")
+            (id.contains("onboarding") && card.points <= 0)
     }
 
     private fun isActionableCard(card: FlyoutCard, config: TaskConfig): Boolean =
@@ -694,10 +846,15 @@ class RewardsApiEngine(
         }
     }
 
-    private suspend fun tryClaimBonusPoints() {
-        val dashRes = fetchRewardsPage("$rewardsOrigin/dashboard", referer = "$rewardsOrigin/earn") ?: return
-        if (!dashRes.isSuccessful || isLoginRedirect(dashRes)) return
-        val actionId = discoverServerAction(dashRes.body, listOf("reportClaimAllPoints")) ?: return
+    private suspend fun tryClaimBonusPoints(): Int? {
+        val dashRes = fetchRewardsPage("$rewardsOrigin/dashboard", referer = "$rewardsOrigin/earn") ?: return null
+        if (!dashRes.isSuccessful || isLoginRedirect(dashRes)) return null
+        val claimableBefore = RewardsParsers.extractClaimablePoints(dashRes.body)
+        if (claimableBefore == 0) {
+            log(LogLevel.INFO, "BONUS", "No claimable bonus points right now (0 pts)")
+            return null
+        }
+        val actionId = discoverServerAction(dashRes.body, listOf("reportClaimAllPoints")) ?: return null
         val buildId = RewardsParsers.parseBuildId(dashRes.body)
         val headers = buildMap {
             put("User-Agent", RewardsHttpClient.DESKTOP_USER_AGENT)
@@ -718,8 +875,14 @@ class RewardsApiEngine(
             )
         }.getOrNull()
         if (res != null && res.isSuccessful) {
+            val delta = claimableBefore ?: 0
+            if (delta > 0) {
+                log(LogLevel.SUCCESS, "BONUS", "Claimed bonus points (+$delta pts) on /dashboard")
+                return delta
+            }
             log(LogLevel.SUCCESS, "BONUS", "Checked/claimed bonus points on /dashboard")
         }
+        return null
     }
 
     private suspend fun reportFlyoutCard(
@@ -727,6 +890,15 @@ class RewardsApiEngine(
         snapshot: FlyoutSnapshot,
         tag: String
     ): Boolean {
+        if (card.isSearchOnBing && card.destinationUrl.startsWith("http", ignoreCase = true)) {
+            runCatching {
+                searchFetcher.fetchSearchHtml(
+                    card.destinationUrl,
+                    http.deviceIdentity.desktopUserAgent,
+                    http.exportCookies("bing.com")
+                )
+            }
+        }
         val payload = buildJsonObject {
             put("ActivityType", card.activityType.ifBlank { "bingredirect" })
             put("ActivitySubType", card.promotionSubtype)
@@ -975,10 +1147,12 @@ class RewardsApiEngine(
     private suspend fun fetchMobileCounterFallback(): Pair<Int, Int>? {
         val mobRes = runCatching {
             http.get(
-                url = "$bingOrigin$FLYOUT_USER_INFO_PATH",
+                url = "$bingOrigin$FLYOUT_USER_INFO_PATH&_t=${System.currentTimeMillis()}",
                 headers = mapOf(
                     "User-Agent" to RewardsHttpClient.MOBILE_USER_AGENT,
                     "Referer" to "$bingOrigin/",
+                    "Cache-Control" to "no-cache",
+                    "Pragma" to "no-cache",
                     "Accept" to "application/json"
                 )
             )
@@ -998,10 +1172,12 @@ class RewardsApiEngine(
 
         val infoRes = runCatching {
             http.get(
-                url = "$bingOrigin$FLYOUT_USER_INFO_PATH",
+                url = "$bingOrigin$FLYOUT_USER_INFO_PATH&_t=${System.currentTimeMillis()}",
                 headers = mapOf(
                     "User-Agent" to RewardsHttpClient.DESKTOP_USER_AGENT,
                     "Referer" to "$bingOrigin$FLYOUT_PAGE_PATH",
+                    "Cache-Control" to "no-cache",
+                    "Pragma" to "no-cache",
                     "Accept" to "application/json"
                 )
             )
@@ -1394,7 +1570,7 @@ class RewardsApiEngine(
         }
     }
 
-    private suspend fun runReadToEarn(accessToken: String, config: TaskConfig) {
+    private suspend fun runReadToEarn(accessToken: String, config: TaskConfig): Pair<Int, Int> {
         val headers = readEarnHeaders(accessToken)
         val dashRes = runCatching {
             http.get("$platformOrigin/dapi/me?channel=SAAndroid&options=613", headers)
@@ -1402,12 +1578,12 @@ class RewardsApiEngine(
 
         if (dashRes == null || !dashRes.isSuccessful) {
             log(LogLevel.WARN, "READ", "Platform dashboard unavailable (HTTP ${dashRes?.code ?: "err"})")
-            return
+            return lastReadEarned to lastReadLimit
         }
 
         val promos = runCatching {
             json.parseToJsonElement(dashRes.body).asObj()?.get("response").asObj()?.get("promotions").asArr()
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return lastReadEarned to lastReadLimit
 
         val readPromo = promos.firstOrNull { promo ->
             promo.asObj()?.get("attributes").asObj()?.strOrEmpty("type")?.contains("msnreadearn", ignoreCase = true) == true
@@ -1415,20 +1591,21 @@ class RewardsApiEngine(
 
         if (readPromo == null) {
             log(LogLevel.INFO, "READ", "No Read to Earn offer available for this account")
-            return
+            return 0 to 0
         }
 
-        val attrs = readPromo["attributes"].asObj() ?: return
+        val attrs = readPromo["attributes"].asObj() ?: return lastReadEarned to lastReadLimit
         val offerId = attrs.strOrEmpty("offerid")
         val startProgress = attrs.intOrNull("pointprogress") ?: 0
         val maxPoints = attrs.intOrNull("pointmax") ?: 30
         if (isReadToEarnComplete(attrs)) {
             log(LogLevel.INFO, "READ", "Read to Earn already complete ($startProgress/$maxPoints)")
-            return
+            return startProgress to maxPoints
         }
 
         log(LogLevel.INFO, "READ", "Starting Read to Earn ($startProgress/$maxPoints)")
         var completed = 0
+        var latestProgress = startProgress
         for (i in 1..12) {
             currentCoroutineContext().ensureActive()
             val payload = buildJsonObject {
@@ -1465,9 +1642,10 @@ class RewardsApiEngine(
             if (updatedPromo != null) {
                 val prog = updatedPromo.intOrNull("pointprogress") ?: 0
                 val max = updatedPromo.intOrNull("pointmax") ?: maxPoints
+                latestProgress = prog
                 if (updatedPromo.strOrEmpty("complete").equals("true", ignoreCase = true) || prog >= max) {
                     log(LogLevel.SUCCESS, "READ", "Read to Earn complete ($prog/$max)!")
-                    return
+                    return prog to max
                 }
             }
 
@@ -1477,13 +1655,31 @@ class RewardsApiEngine(
             )
             delay(scaledDelayMs(delayMs))
         }
-        log(LogLevel.INFO, "READ", "Finished $completed read reports")
+        log(LogLevel.INFO, "READ", "Finished $completed read reports ($latestProgress/$maxPoints)")
+        return latestProgress to maxPoints
     }
 
     private fun parseDailySetCards(dailySetObj: JsonObject?): List<FlyoutCard> {
-        if (dailySetObj == null) return emptyList()
-        val todayEntry = dailySetObj.entries.firstOrNull() ?: return emptyList()
-        val arr = todayEntry.value.asArr() ?: return emptyList()
+        if (dailySetObj == null || dailySetObj.isEmpty()) return emptyList()
+        val localToday = LocalDate.now()
+        val utcToday = LocalDate.now(ZoneOffset.UTC)
+        val formats = listOf(
+            DateTimeFormatter.ofPattern("MM/dd/yyyy", Locale.US),
+            DateTimeFormatter.ofPattern("M/d/yyyy", Locale.US),
+            DateTimeFormatter.ISO_LOCAL_DATE
+        )
+        val parsed = dailySetObj.entries.map { (key, value) ->
+            val date = formats.firstNotNullOfOrNull { fmt ->
+                runCatching { LocalDate.parse(key.trim(), fmt) }.getOrNull()
+            }
+            Triple(key, date, value)
+        }
+        val todayEntry = parsed.firstOrNull { it.second == localToday }
+            ?: parsed.firstOrNull { it.second == utcToday }
+            ?: parsed.filter { it.second != null }.maxByOrNull { it.second!! }
+            ?: parsed.lastOrNull()
+            ?: return emptyList()
+        val arr = todayEntry.third.asArr() ?: return emptyList()
         return parseCardArray(arr)
     }
 
@@ -1500,17 +1696,35 @@ class RewardsApiEngine(
     private fun parseCardObject(obj: JsonObject): FlyoutCard? {
         val offerId = obj.strOrEmpty("offerId")
         if (offerId.isBlank()) return null
+        if (obj.boolOrFalse("isHidden")) return null
         val lockedStatus = obj.strOrEmpty("exclusiveLockedFeatureStatus")
+        val priority = obj.intOrNull("priority") ?: 0
+        if (priority < 0 && !lockedStatus.equals("unlocked", ignoreCase = true)) return null
+        val attrs = obj["attributes"].asObj()
+        if (attrs?.strOrEmpty("promotional").equals("true", ignoreCase = true)) return null
+
+        val points = obj.intOrNull("pointProgressMax") ?: obj.intOrNull("max") ?: 0
+        val progress = obj.intOrNull("pointProgress") ?: attrs?.intOrNull("pointprogress") ?: 0
+        val complete = obj.boolOrFalse("complete") || (points > 0 && progress >= points)
+        val destUrl = obj.strOrEmpty("destinationUrl")
+        val subtype = obj.strOrEmpty("promotionSubtype")
+        val isSearchOnBing = offerId.contains("exploreonbing", ignoreCase = true) ||
+            subtype.contains("exploreonbing", ignoreCase = true) ||
+            destUrl.contains("rwAutoFlyout=exb", ignoreCase = true) ||
+            attrs?.strOrEmpty("isExploreOnBingTask").equals("true", ignoreCase = true)
+
         return FlyoutCard(
             offerId = offerId,
             title = obj.strOrEmpty("title").ifBlank { offerId },
-            points = obj.intOrNull("pointProgressMax") ?: obj.intOrNull("max") ?: 0,
-            complete = obj.boolOrFalse("complete"),
+            points = points,
+            complete = complete,
             hash = obj.strOrEmpty("hash"),
             activityType = obj.strOrEmpty("activityType"),
-            promotionSubtype = obj.strOrEmpty("promotionSubtype"),
-            destinationUrl = obj.strOrEmpty("destinationUrl"),
-            locked = lockedStatus.equals("locked", ignoreCase = true)
+            promotionSubtype = subtype,
+            destinationUrl = destUrl,
+            locked = lockedStatus.equals("locked", ignoreCase = true),
+            pointProgress = progress,
+            isSearchOnBing = isSearchOnBing
         )
     }
 
@@ -1523,12 +1737,66 @@ class RewardsApiEngine(
         return (obj.intOrNull("pointProgress") ?: 0) to (obj.intOrNull("pointProgressMax") ?: 0)
     }
 
-    private fun mergeMeta(fresh: AccountSummary, previous: AccountSummary): AccountSummary =
-        fresh.copy(
+    private fun resolveDailyMinTarget(
+        detectedTier: String,
+        dailyPointMax: Int,
+        config: TaskConfig?
+    ): Int {
+        return when (config?.profileTier?.uppercase()) {
+            "GOLD" -> maxOf(120, dailyPointMax)
+            "BRONZE" -> maxOf(75, dailyPointMax)
+            else -> when {
+                detectedTier.equals("GOLD", ignoreCase = true) || dailyPointMax >= 120 -> maxOf(120, dailyPointMax)
+                else -> maxOf(75, dailyPointMax)
+            }
+        }
+    }
+
+    private fun applyDailyTargetMeta(
+        summary: AccountSummary,
+        snapshot: FlyoutSnapshot?,
+        config: TaskConfig
+    ): AccountSummary {
+        val tier = when (config.profileTier.uppercase()) {
+            "GOLD" -> "GOLD"
+            "BRONZE" -> "BRONZE"
+            else -> summary.accountTier.ifBlank { snapshot?.summary?.accountTier.orEmpty() }
+        }
+        val dMax = snapshot?.dailyPointMax ?: lastDailyPointMax
+        val target = resolveDailyMinTarget(tier, dMax, config)
+        val dailyEarnedPts = snapshot?.dailySetCards?.filter { it.complete }?.sumOf { it.points } ?: 0
+        val effectiveRead = maxOf(summary.readToEarnEarned, lastReadEarned)
+        val effectiveReadLimit = maxOf(summary.readToEarnLimit, lastReadLimit)
+        val effectiveToday = maxOf(
+            summary.todayPoints,
+            summary.desktopEarned + summary.mobileEarned + dailyEarnedPts + effectiveRead
+        )
+        return summary.copy(
+            todayPoints = effectiveToday,
+            readToEarnEarned = effectiveRead,
+            readToEarnLimit = effectiveReadLimit,
+            accountTier = tier,
+            dailyMinTarget = target
+        )
+    }
+
+    private fun mergeMeta(
+        fresh: AccountSummary,
+        previous: AccountSummary,
+        snapshot: FlyoutSnapshot? = null,
+        config: TaskConfig? = null
+    ): AccountSummary {
+        val merged = fresh.copy(
             streakProtectionOn = fresh.streakProtectionOn ?: previous.streakProtectionOn,
             streakProtectionDaysLeft = fresh.streakProtectionDaysLeft ?: previous.streakProtectionDaysLeft,
-            email = fresh.email.ifBlank { previous.email }
+            email = fresh.email.ifBlank { previous.email },
+            readToEarnEarned = maxOf(fresh.readToEarnEarned, previous.readToEarnEarned, lastReadEarned),
+            readToEarnLimit = maxOf(fresh.readToEarnLimit, previous.readToEarnLimit, lastReadLimit),
+            accountTier = fresh.accountTier.ifBlank { previous.accountTier },
+            dailyTargetWarning = previous.dailyTargetWarning
         )
+        return if (config != null) applyDailyTargetMeta(merged, snapshot, config) else merged
+    }
 
     private fun isChallengePage(html: String): Boolean {
         val lower = html.lowercase()
@@ -1555,7 +1823,7 @@ class RewardsApiEngine(
         private const val PLATFORM_ORIGIN = "https://prod.rewardsplatform.microsoft.com"
         private const val STAGNANT_LIMIT = 6
         private const val MAX_SEARCHES = 60
-        private const val MAX_VERIFICATION_PASSES = 2
+        private const val MAX_VERIFICATION_PASSES = 3
         private val STREAK_ACTION_NAMES = listOf(
             "reportSetStreakProtection",
             "setStreakProtection",
