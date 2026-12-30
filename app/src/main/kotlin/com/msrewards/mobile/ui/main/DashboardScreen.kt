@@ -406,8 +406,8 @@ fun DashboardScreen(
                                 } else {
                                     state.summary.desktopEarned + state.summary.mobileEarned
                                 }
-                                val minTarget = state.summary.dailyMinTarget.coerceAtLeast(75)
-                                HeroStat("Today", "$todayDisplay/$minTarget")
+                                val minTarget = state.summary.dailyMinTarget
+                                HeroStat("Today", if (minTarget > 0) "$todayDisplay/$minTarget" else "$todayDisplay pts")
                                 HeroStat("Daily", "${state.summary.dailySetDone}/${state.summary.dailySetTotal}")
                                 HeroStat("Promos", "${state.summary.morePromosDone}/${state.summary.morePromosTotal}")
                                 val readLimitDisplay = state.summary.readToEarnLimit.takeIf { it > 0 } ?: 30
