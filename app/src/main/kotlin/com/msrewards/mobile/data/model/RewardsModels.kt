@@ -53,7 +53,8 @@ data class TaskConfig(
     val minTaskDelaySec: Int = 15,
     val maxTaskDelaySec: Int = 30,
     val minAccountDelaySec: Int = 120,
-    val maxAccountDelaySec: Int = 300
+    val maxAccountDelaySec: Int = 300,
+    val profileTier: String = "AUTO"
 ) {
     companion object {
         fun pcSafePreset(existing: TaskConfig = TaskConfig()): TaskConfig = existing.copy(
@@ -92,7 +93,12 @@ data class AccountSummary(
     val punchCardsTotal: Int = 0,
     val streakProtectionOn: Boolean? = null,
     val streakProtectionDaysLeft: Int? = null,
-    val lastUpdatedMs: Long = 0L
+    val lastUpdatedMs: Long = 0L,
+    val readToEarnEarned: Int = 0,
+    val readToEarnLimit: Int = 0,
+    val accountTier: String = "",
+    val dailyMinTarget: Int = 75,
+    val dailyTargetWarning: String = ""
 )
 
 @Serializable
@@ -185,7 +191,9 @@ data class FlyoutCard(
     val activityType: String,
     val promotionSubtype: String,
     val destinationUrl: String,
-    val locked: Boolean = false
+    val locked: Boolean = false,
+    val pointProgress: Int = 0,
+    val isSearchOnBing: Boolean = false
 )
 
 data class PunchCardInfo(
