@@ -105,7 +105,7 @@ fun AboutScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Version 1.2.2 • Built by tbk",
+                text = "Version 1.2.3 • Built by tbk",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
