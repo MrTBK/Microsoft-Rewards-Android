@@ -31,6 +31,7 @@ import com.msrewards.mobile.data.network.WebhookNotifier
 import com.msrewards.mobile.data.storage.SecureSessionStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -98,6 +99,7 @@ class RewardsRunWorker(
         var totalGained = 0
         var succeeded = 0
         var lastError: String? = null
+        var finalized = false
         val summaryLines = mutableListOf<String>()
 
         try {
@@ -234,6 +236,9 @@ class RewardsRunWorker(
         } finally {
             runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
             runCatching { if (wakeLock.isHeld) wakeLock.release() }
+            if (!finalized && RewardsRunManager.uiState.value.status == com.msrewards.mobile.data.model.RunStatus.RUNNING) {
+                RewardsRunManager.markFailed(lastError ?: "Run interrupted")
+            }
         }
 
         val notifTitle = if (succeeded > 0) "Rewards Complete (+$totalGained pts)" else "Rewards Run Attention"
@@ -248,6 +253,7 @@ class RewardsRunWorker(
             }
         }
 
+        finalized = true
         return if (succeeded > 0) {
             RewardsRunManager.markCompleted(totalGained)
             Result.success()
@@ -280,8 +286,11 @@ class RewardsRunWorker(
                 RewardsRunManager.updateAccountSession(applicationContext, account.id, bing, rewards, access, refresh, email)
             }
         )
-        return runCatching { !engine.hasPendingWork(account.session, account.config) }
-            .getOrDefault(false)
+        return runCatching {
+            withTimeoutOrNull(15_000L) {
+                !engine.hasPendingWork(account.session, account.config)
+            } ?: false
+        }.getOrDefault(false)
     }
 
     private fun ensureNotificationChannel() {
