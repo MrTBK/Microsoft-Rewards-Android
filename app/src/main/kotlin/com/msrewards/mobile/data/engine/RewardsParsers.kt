@@ -236,6 +236,54 @@ object RewardsParsers {
         return seen.values.toList()
     }
 
+    private val pointClaimRegex = Regex(""""pointClaim"\s*:\s*\{[^{}]{0,350}?"points"\s*:\s*(?:"(\d+)"|(\d+))""")
+    private val activeLevelNameRegex = Regex(""""activeLevelName"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+    private val activeLevelRegex = Regex(""""activeLevel"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+
+    fun extractClaimablePoints(html: String): Int? {
+        val unescaped = html.replace(rscUnescapeRegex, "\"")
+        val match = pointClaimRegex.findAll(unescaped).lastOrNull() ?: return null
+        val raw = match.groupValues.drop(1).firstOrNull { it.isNotBlank() } ?: return null
+        return raw.toIntOrNull()
+    }
+
+    fun extractProfileTier(viewModel: JsonObject?, rawText: String = ""): String {
+        val candidates = mutableListOf<String>()
+        if (viewModel != null) {
+            val flyout = viewModel["flyoutResult"].asObj()
+            val userInfo = viewModel["userInfo"].asObj() ?: flyout?.get("userInfo").asObj()
+            val attrs = userInfo?.get("profile").asObj()?.get("attributes").asObj()
+            val levelPromo = flyout?.get("levelInfoPromotion").asObj()
+            val benefitsPromo = flyout?.get("levelBenefitsPromotion").asObj()
+            candidates += listOfNotNull(
+                attrs?.strOrEmpty("level"),
+                attrs?.strOrEmpty("activeLevelName"),
+                attrs?.strOrEmpty("activeLevel"),
+                userInfo?.strOrEmpty("level"),
+                levelPromo?.strOrEmpty("title"),
+                levelPromo?.get("attributes").asObj()?.strOrEmpty("activeLevelName"),
+                benefitsPromo?.strOrEmpty("title"),
+                benefitsPromo?.get("attributes").asObj()?.strOrEmpty("activeLevelName")
+            )
+        }
+        val unescaped = rawText.replace(rscUnescapeRegex, "\"")
+        activeLevelNameRegex.find(unescaped)?.groupValues?.get(1)?.let { candidates += it }
+        activeLevelRegex.find(unescaped)?.groupValues?.get(1)?.let { candidates += it }
+
+        for (raw in candidates) {
+            val lower = raw.trim().lowercase()
+            if (lower.isBlank()) continue
+            if (lower.contains("gold") || lower == "level2" || lower == "newlevel2" || lower == "2") {
+                return "GOLD"
+            }
+            if (lower.contains("silver")) return "SILVER"
+            if (lower.contains("bronze") || lower == "level1" || lower == "newlevel1" || lower == "1") {
+                return "BRONZE"
+            }
+        }
+        return ""
+    }
+
     fun routerStateTree(segment: String): String {
         val tree = """["",{"children":["(nav)",{"children":["$segment",{"children":["__PAGE__",{},null,null,0]},null,null,0]},null,null,0]},null,null,16]"""
         return URLEncoder.encode(tree, "UTF-8")
