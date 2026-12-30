@@ -6,6 +6,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
+import com.msrewards.mobile.data.engine.OAuthHelper
 import com.msrewards.mobile.data.engine.RewardsApiEngine
 import com.msrewards.mobile.data.engine.SessionExpiredException
 import com.msrewards.mobile.data.model.AccountProfile
@@ -31,6 +32,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -63,11 +67,12 @@ object RewardsRunManager {
         synchronized(this) {
             if (initialized) return
             val vault = SecureSessionStore(context.applicationContext).loadVault()
+            val cleanedAccounts = vault.accounts.map { resetAccountIfPreviousDay(it) }
             val maxId = vault.logs.maxOfOrNull { it.id } ?: 0L
             nextLogId.set(maxId + 1L)
             _uiState.update {
                 it.copy(
-                    accounts = vault.accounts,
+                    accounts = cleanedAccounts,
                     activeAccountId = vault.activeAccountId,
                     schedule = vault.schedule,
                     webhooks = vault.webhooks,
@@ -75,8 +80,43 @@ object RewardsRunManager {
                     logs = vault.logs
                 )
             }
+            if (cleanedAccounts != vault.accounts) {
+                SecureSessionStore(context.applicationContext).saveVault(vault.copy(accounts = cleanedAccounts))
+            }
             DailyScheduleHelper.applySchedule(context.applicationContext, vault.schedule)
             initialized = true
+        }
+    }
+
+    fun isSummaryFromPreviousDay(lastUpdatedMs: Long): Boolean {
+        if (lastUpdatedMs <= 0L) return false
+        val updatedDate = Instant.ofEpochMilli(lastUpdatedMs).atZone(ZoneId.systemDefault()).toLocalDate()
+        return updatedDate != LocalDate.now()
+    }
+
+    private fun resetAccountIfPreviousDay(account: AccountProfile): AccountProfile {
+        if (!isSummaryFromPreviousDay(account.summary.lastUpdatedMs)) return account
+        return account.copy(
+            summary = account.summary.copy(
+                todayPoints = 0,
+                desktopEarned = 0,
+                mobileEarned = 0,
+                dailySetDone = 0,
+                morePromosDone = 0,
+                punchCardsDone = 0,
+                readToEarnEarned = 0,
+                dailyTargetWarning = ""
+            )
+        )
+    }
+
+    fun resetStaleDailyCountersIfNeeded(context: Context, accountId: String? = null) {
+        ensureInitialized(context)
+        val updated = _uiState.value.accounts.map { account ->
+            if (accountId == null || account.id == accountId) resetAccountIfPreviousDay(account) else account
+        }
+        if (updated != _uiState.value.accounts) {
+            persistVault(context, accounts = updated)
         }
     }
 
@@ -396,6 +436,7 @@ object RewardsRunManager {
 
     suspend fun refreshSummary(context: Context, accountId: String? = _uiState.value.activeAccountId) {
         ensureInitialized(context)
+        resetStaleDailyCountersIfNeeded(context, accountId)
         val account = _uiState.value.accounts.firstOrNull { it.id == accountId } ?: return
         if (!account.session.hasWebSession) return
         val http = RewardsHttpClient(
@@ -417,10 +458,42 @@ object RewardsRunManager {
         try {
             val snapshot = engine.fetchFlyoutSnapshot(account.email, throwOnAuthError = true)
             if (snapshot != null) {
+                var activeToken = account.session.mobileAccessToken
+                var activeRefresh = account.session.mobileRefreshToken
+                if (activeRefresh.isNotBlank()) {
+                    OAuthHelper.refreshAccessToken(http, activeRefresh)?.let { tok ->
+                        activeToken = tok.accessToken
+                        if (tok.refreshToken.isNotBlank()) activeRefresh = tok.refreshToken
+                    }
+                }
+                val readPair = if (activeToken.isNotBlank()) engine.fetchMobileReadProgress(activeToken) else null
+                val rEarned = readPair?.first ?: 0
+                val rLimit = readPair?.second ?: account.summary.readToEarnLimit
+                val dailyEarnedPts = snapshot.dailySetCards.filter { it.complete }.sumOf { it.points }
+                val effectiveTier = when (account.config.profileTier.uppercase()) {
+                    "GOLD" -> "GOLD"
+                    "BRONZE" -> "BRONZE"
+                    else -> snapshot.summary.accountTier.ifBlank { account.summary.accountTier }
+                }
+                val minTarget = when {
+                    effectiveTier == "GOLD" || snapshot.dailyPointMax >= 120 -> maxOf(120, snapshot.dailyPointMax)
+                    else -> maxOf(75, snapshot.dailyPointMax)
+                }
+                val effectiveToday = maxOf(
+                    snapshot.summary.todayPoints,
+                    snapshot.summary.desktopEarned + snapshot.summary.mobileEarned + dailyEarnedPts + rEarned
+                )
+
                 val merged = snapshot.summary.copy(
+                    todayPoints = effectiveToday,
+                    readToEarnEarned = rEarned,
+                    readToEarnLimit = rLimit,
+                    accountTier = effectiveTier,
+                    dailyMinTarget = minTarget,
                     streakProtectionOn = snapshot.summary.streakProtectionOn ?: account.summary.streakProtectionOn,
                     streakProtectionDaysLeft = snapshot.summary.streakProtectionDaysLeft ?: account.summary.streakProtectionDaysLeft,
-                    email = snapshot.summary.email.ifBlank { account.email }
+                    email = snapshot.summary.email.ifBlank { account.email },
+                    dailyTargetWarning = if (effectiveToday >= minTarget) "" else account.summary.dailyTargetWarning
                 )
                 updateSummary(context, account.id, merged)
                 updateAccountSession(
@@ -428,11 +501,11 @@ object RewardsRunManager {
                     account.id,
                     http.exportCookies("bing.com"),
                     http.exportCookies("rewards.bing.com"),
-                    account.session.mobileAccessToken,
-                    account.session.mobileRefreshToken,
+                    activeToken,
+                    activeRefresh,
                     merged.email
                 )
-                appendLog(LogLevel.INFO, "SYNC", "${account.displayName}: ${merged.points} pts")
+                appendLog(LogLevel.INFO, "SYNC", "${account.displayName}: ${merged.points} pts | Today: $effectiveToday/$minTarget")
             }
         } catch (_: SessionExpiredException) {
             markNeedsReLogin(context, account.id, true)
