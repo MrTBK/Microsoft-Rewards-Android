@@ -166,8 +166,9 @@ fun DashboardScreen(
     LaunchedEffect(active?.id) {
         val current = state.activeAccount
         if (current != null && current.session.hasWebSession && !isRunning) {
+            val isNewDay = RewardsRunManager.isSummaryFromPreviousDay(current.summary.lastUpdatedMs)
             val staleMs = System.currentTimeMillis() - current.summary.lastUpdatedMs
-            if (staleMs > 5 * 60 * 1000L) {
+            if (isNewDay || staleMs > 5 * 60 * 1000L) {
                 RewardsRunManager.refreshSummary(context, current.id)
             }
         }
@@ -405,10 +406,12 @@ fun DashboardScreen(
                                 } else {
                                     state.summary.desktopEarned + state.summary.mobileEarned
                                 }
-                                HeroStat("Today", "$todayDisplay pts")
+                                val minTarget = state.summary.dailyMinTarget.coerceAtLeast(75)
+                                HeroStat("Today", "$todayDisplay/$minTarget")
                                 HeroStat("Daily", "${state.summary.dailySetDone}/${state.summary.dailySetTotal}")
                                 HeroStat("Promos", "${state.summary.morePromosDone}/${state.summary.morePromosTotal}")
-                                HeroStat("Quests", "${state.summary.punchCardsDone}/${state.summary.punchCardsTotal}")
+                                val readLimitDisplay = state.summary.readToEarnLimit.takeIf { it > 0 } ?: 30
+                                HeroStat("Read", "${state.summary.readToEarnEarned}/$readLimitDisplay")
                             }
 
                             Spacer(modifier = Modifier.height(8.dp))
@@ -418,13 +421,23 @@ fun DashboardScreen(
                                 active.session.hasMobileToken -> "Connected (Web + App)"
                                 else -> "Web Only"
                             }
+                            val tierNote = state.summary.accountTier.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
                             val proxyNote = if (active?.proxy?.enabled == true) " • Proxy ON" else ""
                             Text(
-                                text = sessionLabel + proxyNote +
+                                text = sessionLabel + tierNote + proxyNote +
                                     if (state.pointsGainedThisRun > 0) "  •  This run: +${state.pointsGainedThisRun} pts" else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )
+                            if (state.summary.dailyTargetWarning.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "⚠ ${state.summary.dailyTargetWarning}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFFFE082),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -671,6 +684,26 @@ fun DashboardScreen(
                                     }
                                     TaskToggleRow("Skip 0-Point Tasks", state.config.skipNonPointTasks, !isRunning) { c ->
                                         RewardsRunManager.updateConfig(context) { it.copy(skipNonPointTasks = c) }
+                                    }
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                                    Text("Daily Minimum Check", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        text = "Re-checks dashboard & warns if daily points stay below minimum (Bronze 75 / Gold 120).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf("AUTO" to "Auto", "BRONZE" to "Bronze (75)", "GOLD" to "Gold (120)").forEach { (key, label) ->
+                                            FilterChip(
+                                                selected = state.config.profileTier.equals(key, ignoreCase = true),
+                                                enabled = !isRunning,
+                                                onClick = {
+                                                    RewardsRunManager.updateConfig(context) { it.copy(profileTier = key) }
+                                                },
+                                                label = { Text(label, maxLines = 1) }
+                                            )
+                                        }
                                     }
                                 }
                             }
