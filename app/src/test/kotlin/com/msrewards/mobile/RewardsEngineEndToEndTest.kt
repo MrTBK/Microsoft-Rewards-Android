@@ -58,6 +58,7 @@ class RewardsEngineEndToEndTest {
     private var singularPromoDone = true
     private var claimableBonus = 15
     private var profileTierName = "Bronze"
+    private var stallReadToEarn = false
     private val webhookPayloads = CopyOnWriteArrayList<String>()
 
     private val promoReportCalls = AtomicInteger(0)
@@ -255,8 +256,10 @@ class RewardsEngineEndToEndTest {
                     balance += 5
                 } else if (body.contains("\"type\":101")) {
                     readCalls.incrementAndGet()
-                    readProgress = (readProgress + 10).coerceAtMost(30)
-                    balance += 10
+                    if (!stallReadToEarn) {
+                        readProgress = (readProgress + 10).coerceAtMost(30)
+                        balance += 10
+                    }
                 }
                 respondJson(ex, 200, """{"response":{"balance":$balance}}""")
                 return@createContext
@@ -669,9 +672,62 @@ class RewardsEngineEndToEndTest {
         assertTrue("Expected today's Daily Set completed even when yesterday was in map", dailyDone)
         assertTrue("Expected singular dailySurprisePromotion completed", singularPromoDone)
         assertEquals("GOLD", summary.accountTier)
-        assertEquals(120, summary.dailyMinTarget)
-        assertTrue("Expected warning when Gold account only gets <120 pts", summary.dailyTargetWarning.contains("120"))
-        assertTrue(logs.any { it.second.contains("below GOLD minimum") })
+        assertEquals(55, summary.dailyMinTarget)
+        assertEquals("", summary.dailyTargetWarning)
+
+        // When user explicitly locks profileTier="GOLD", enforces 120 minimum and warns if below
+        val strictSummary = engine.runAll(
+            SessionData(bingCookies = "_U=ok", mobileAccessToken = "tok-123"),
+            TaskConfig(
+                doDesktopSearch = true,
+                doMobileSearch = false,
+                doDailySet = true,
+                doMorePromotions = true,
+                doPunchCards = true,
+                doStreakProtection = false,
+                doDailyCheckIn = false,
+                doReadToEarn = true,
+                profileTier = "GOLD"
+            )
+        )
+        assertEquals(120, strictSummary.dailyMinTarget)
+        assertTrue("Expected warning when explicit Gold 120 target not reached", strictSummary.dailyTargetWarning.contains("120"))
+        assertTrue(logs.any { it.second.contains("below GOLD target") })
+    }
+
+    @Test
+    fun newAccountWithStalledSearchAndRead_doesNotLoopOrHang() = runTest {
+        cooldownZeroPointsUntilCall = 100
+        stallReadToEarn = true
+        pcEarned = 0
+        pcLimit = 15
+        dailyDone = true
+        promoDone = true
+        checkInDone = true
+        readProgress = 0
+        val engine = buildEngine()
+
+        val summary = engine.runAll(
+            SessionData(bingCookies = "_U=ok", mobileAccessToken = "tok-123"),
+            TaskConfig(
+                doDailySet = false,
+                doMorePromotions = false,
+                doPunchCards = false,
+                doStreakProtection = false,
+                doDailyCheckIn = false,
+                doReadToEarn = true,
+                doMobileSearch = false,
+                doDesktopSearch = true,
+                cooldownAutoResume = true
+            )
+        )
+
+        assertEquals(0, summary.desktopEarned)
+        assertEquals(0, summary.readToEarnEarned)
+        // 4 before single cooldown + 6 stagnant = 10; verification passes must NOT re-run search
+        assertEquals(10, searchCalls.get())
+        // 3 stagnant reads; verification passes must NOT re-run stalled Read to Earn
+        assertEquals(3, readCalls.get())
     }
 
     @Test
