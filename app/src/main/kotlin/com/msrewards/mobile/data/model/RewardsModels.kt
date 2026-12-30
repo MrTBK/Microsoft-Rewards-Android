@@ -97,7 +97,7 @@ data class AccountSummary(
     val readToEarnEarned: Int = 0,
     val readToEarnLimit: Int = 0,
     val accountTier: String = "",
-    val dailyMinTarget: Int = 75,
+    val dailyMinTarget: Int = 0,
     val dailyTargetWarning: String = ""
 )
 
